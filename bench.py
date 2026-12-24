@@ -41,17 +41,28 @@ def search(client: httpx.Client, core: str, query: np.ndarray, params: str) -> s
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="http://localhost:8983/solr")
-    parser.add_argument("--docs", type=int, default=10_000)
+    parser.add_argument("--docs", type=int, default=10_000, help="number of synthetic documents")
+    parser.add_argument("--vectors", help=".npz file with normalized `docs` and `queries` arrays, instead of synthetic")
     args = parser.parse_args()
 
-    rng = np.random.default_rng(0)
-    projection = rng.normal(size=(LATENT, DIM))
-    docs, queries = make_vectors(rng, projection, args.docs), make_vectors(rng, projection, QUERIES)
+    if args.vectors:
+        data = np.load(args.vectors)
+        docs, queries = data["docs"], data["queries"]
+    else:
+        rng = np.random.default_rng(0)
+        projection = rng.normal(size=(LATENT, DIM))
+        docs, queries = make_vectors(rng, projection, args.docs), make_vectors(rng, projection, QUERIES)
     exact = [set(row) for row in np.argsort(-(queries @ docs.T), axis=1)[:, :K].tolist()]
 
     core = f"bench_{uuid.uuid4().hex}"
     store = SolrDocumentStore(
-        url=args.url, core=core, embedding_dim=DIM, create_core=True, auth=None, batch_size=2000, timeout=120
+        url=args.url,
+        core=core,
+        embedding_dim=docs.shape[1],
+        create_core=True,
+        auth=None,
+        batch_size=2000,
+        timeout=120,
     )
     with httpx.Client(base_url=args.url, timeout=120) as client:
         try:
@@ -60,7 +71,7 @@ def main() -> None:
             )
             version = client.get("/admin/info/system").json()["lucene"]["solr-spec-version"]
             index = client.get(f"/{core}/admin/luke", params={"numTerms": 0}).json()["index"]
-            print(f"Solr {version}, {args.docs} documents, {index['segmentCount']} segments, {QUERIES} queries\n")
+            print(f"Solr {version}, {len(docs)} documents, {index['segmentCount']} segments, {len(queries)} queries\n")
             print("| `{!knn}` parameters | recall@10 |\n|---|---|")
             for params in VARIANTS:
                 found = [search(client, core, query, params) for query in queries]
