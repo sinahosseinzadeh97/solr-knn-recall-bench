@@ -2,7 +2,7 @@
 # requires-python = ">=3.11"
 # dependencies = ["solr-haystack==2.2.0", "httpx", "numpy"]
 # ///
-"""Compare Solr's approximate {!knn} search with exact cosine search (recall@10)."""
+"""Compare Solr's approximate {!knn} search with exact cosine search: recall@10 and response time."""
 
 import argparse
 import uuid
@@ -13,6 +13,7 @@ from haystack import Document
 from haystack_integrations.document_stores.solr import SolrDocumentStore
 
 DIM, LATENT, QUERIES, K = 768, 48, 200, 10
+ROUNDS = 6  # the first round is warm-up and is not counted
 VARIANTS = [
     "topK=10",
     "topK=10 efSearchScaleFactor=2.0",
@@ -29,13 +30,15 @@ def make_vectors(rng: np.random.Generator, projection: np.ndarray, count: int) -
     return (vectors / np.linalg.norm(vectors, axis=1, keepdims=True)).astype(np.float32)
 
 
-def search(client: httpx.Client, core: str, query: np.ndarray, params: str) -> set[int]:
+def search(client: httpx.Client, core: str, query: np.ndarray, params: str) -> tuple[set[int], float]:
     vector = "[" + ",".join(repr(float(value)) for value in query) + "]"
     # `limit` stays at K, so a larger topK widens the search but not the result.
-    body = {"query": f"{{!knn f=embedding {params}}}{vector}", "limit": K, "fields": ["id"]}
+    # `cache=false` stops Solr from answering a repeated query from its result cache.
+    body = {"query": f"{{!knn f=embedding {params} cache=false}}{vector}", "limit": K, "fields": ["id"]}
     response = client.post(f"/{core}/query", json=body)
     response.raise_for_status()
-    return {int(doc["id"]) for doc in response.json()["response"]["docs"]}
+    ids = {int(doc["id"]) for doc in response.json()["response"]["docs"]}
+    return ids, response.elapsed.total_seconds() * 1000
 
 
 def main() -> None:
@@ -72,11 +75,23 @@ def main() -> None:
             version = client.get("/admin/info/system").json()["lucene"]["solr-spec-version"]
             index = client.get(f"/{core}/admin/luke", params={"numTerms": 0}).json()["index"]
             print(f"Solr {version}, {len(docs)} documents, {index['segmentCount']} segments, {len(queries)} queries\n")
-            print("| `{!knn}` parameters | recall@10 |\n|---|---|")
+
+            recalls = {params: [] for params in VARIANTS}
+            times = {params: [] for params in VARIANTS}
+            shuffle = np.random.default_rng(1)
+            for round_number in range(ROUNDS):
+                for query, want in zip(queries, exact, strict=True):
+                    # Shuffled, so no variant always runs first or last.
+                    for params in shuffle.permutation(VARIANTS):
+                        got, milliseconds = search(client, core, query, params)
+                        if round_number > 0:
+                            recalls[params].append(len(got & want) / K)
+                            times[params].append(milliseconds)
+
+            print("| `{!knn}` parameters | recall@10 | median ms | p95 ms |\n|---|---|---|---|")
             for params in VARIANTS:
-                found = [search(client, core, query, params) for query in queries]
-                recall = np.mean([len(got & want) / K for got, want in zip(found, exact, strict=True)])
-                print(f"| `{params}` | {recall:.3f} |")
+                median, p95 = np.percentile(times[params], [50, 95])
+                print(f"| `{params}` | {np.mean(recalls[params]):.3f} | {median:.1f} | {p95:.1f} |")
         finally:
             client.get(
                 "/admin/cores",
